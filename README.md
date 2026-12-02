@@ -8,7 +8,6 @@ Começou como um arquivo `.bat` com `robocopy` e foi reescrita do zero em PowerS
 ![Windows](https://img.shields.io/badge/Windows-10%20%7C%2011-0078D4?logo=windows&logoColor=white)
 ![WPF](https://img.shields.io/badge/Interface-WPF%20%2F%20XAML-512BD4?logo=dotnet&logoColor=white)
 ![Google Drive](https://img.shields.io/badge/Google%20Drive-para%20computador-4285F4?logo=googledrive&logoColor=white)
-![Versão](https://img.shields.io/badge/vers%C3%A3o-2.2.1-2F6A43)
 ![Licença](https://img.shields.io/badge/licen%C3%A7a-MIT-2F6A43)
 
 ![Tela principal](screenshots/01_principal_claro.png)

@@ -1,6 +1,6 @@
 ﻿<#
 .SYNOPSIS
-    Sincronizador de Mapas PDF, versão 2.1
+    Sincronizador de Mapas PDF
 
     Copia para o Google Drive somente os arquivos .pdf da pasta principal do servidor.
     Subpastas da origem são ignoradas e nada é apagado no destino.
@@ -257,27 +257,52 @@ function Test-MutexAbandonado {
     return $false
 }
 
+# Testa uma pasta sem travar. Para caminhos de rede (\\servidor\...), primeiro confere
+# se o servidor existe, com tempo limite: um servidor inexistente faria o Windows
+# esperar até um minuto antes de responder.
+function Test-PastaAcessivel {
+    param([string]$Caminho)
+    if ([string]::IsNullOrWhiteSpace($Caminho)) { return [pscustomobject]@{ Ok = $false; Motivo = 'Pasta não definida.' } }
+    if ($Caminho.TrimEnd('\') -ieq '\\servidor\compartilhamento\MAPAS PDF') {
+        return [pscustomobject]@{ Ok = $false; Motivo = 'A pasta de origem ainda não foi configurada. Clique em Alterar e escolha a pasta do servidor.' }
+    }
+    try {
+        if ($Caminho -match '^\\\\([^\\]+)\\') {
+            $servidor = $Matches[1]
+            $consulta = [System.Net.Dns]::BeginGetHostAddresses($servidor, $null, $null)
+            if (-not $consulta.AsyncWaitHandle.WaitOne(4000)) {
+                return [pscustomobject]@{ Ok = $false; Motivo = "O servidor '$servidor' não respondeu. Verifique a conexão com a rede." }
+            }
+            try { [void][System.Net.Dns]::EndGetHostAddresses($consulta) }
+            catch { return [pscustomobject]@{ Ok = $false; Motivo = "O servidor '$servidor' não foi encontrado na rede." } }
+        }
+        $existe = [bool](Test-Path -LiteralPath $Caminho -PathType Container -ErrorAction SilentlyContinue)
+        if ($existe) { return [pscustomobject]@{ Ok = $true; Motivo = $null } }
+        return [pscustomobject]@{ Ok = $false; Motivo = "A pasta não foi encontrada ou está sem acesso: $Caminho" }
+    } catch {
+        return [pscustomobject]@{ Ok = $false; Motivo = (Get-MensagemErro $_) }
+    }
+}
+
 # Confere se origem e destino estão acessíveis antes de qualquer cópia.
 function Test-SyncAmbiente {
     param($Config, [switch]$CriarDestino)
     $problemas = New-Object 'System.Collections.Generic.List[string]'
     $origemOk = $false; $destinoOk = $false; $destinoExiste = $false
 
-    if ([string]::IsNullOrWhiteSpace($Config.Origem)) {
-        $problemas.Add('A pasta de origem não foi definida.')
-    } elseif (Test-Path -LiteralPath $Config.Origem -PathType Container) {
-        $origemOk = $true
-    } else {
-        $problemas.Add("Não foi possível acessar a origem ($($Config.Origem)). Verifique a conexão com a rede e o servidor.")
-    }
+    $tOrigem = Test-PastaAcessivel $Config.Origem
+    if ($tOrigem.Ok) { $origemOk = $true }
+    else { $problemas.Add('Origem: ' + $tOrigem.Motivo) }
 
+    $tDestino = Test-PastaAcessivel $Config.Destino
     if ([string]::IsNullOrWhiteSpace($Config.Destino)) {
         $problemas.Add('A pasta de destino não foi definida.')
-    } elseif (Test-Path -LiteralPath $Config.Destino -PathType Container) {
+    } elseif ($tDestino.Ok) {
         $destinoOk = $true; $destinoExiste = $true
     } else {
-        $pai = [IO.Path]::GetDirectoryName($Config.Destino.TrimEnd('\'))
-        if ($pai -and (Test-Path -LiteralPath $pai -PathType Container)) {
+        $pai = $null
+        try { $pai = [IO.Path]::GetDirectoryName($Config.Destino.TrimEnd('\')) } catch { }
+        if ($pai -and (Test-PastaAcessivel $pai).Ok) {
             $destinoOk = $true
             if ($CriarDestino) {
                 [void][IO.Directory]::CreateDirectory($Config.Destino)
@@ -308,7 +333,7 @@ function Test-SyncAmbiente {
 # exatamente, porque o filtro *.pdf do Windows também aceitaria ".pdfx", ".pdf_old" etc.
 function Get-PdfsNivelPrincipal {
     param([string]$Pasta)
-    if ([string]::IsNullOrWhiteSpace($Pasta) -or -not (Test-Path -LiteralPath $Pasta -PathType Container)) { return @() }
+    if ([string]::IsNullOrWhiteSpace($Pasta) -or -not (Test-Path -LiteralPath $Pasta -PathType Container -ErrorAction SilentlyContinue)) { return @() }
     $ocultos = [IO.FileAttributes]::Hidden -bor [IO.FileAttributes]::System
     return @(Get-ChildItem -LiteralPath $Pasta -File -Force |
         Where-Object {
@@ -1668,6 +1693,80 @@ public static class SincMapasDwm {
         $dwmDisponivel = $true
     } catch { }
 
+    # Seletor de pasta moderno do Windows (o mesmo do Explorador). É mais rápido que o
+    # antigo, que lia a árvore inteira de pastas e travava em unidades de rede e no Drive.
+    $seletorModerno = $false
+    try {
+        if (-not ('SincMapasPasta' -as [type])) {
+            Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+public static class SincMapasPasta {
+    [ComImport, Guid("DC1C5A9C-E88A-4dde-A5A1-60F82A20AEF7")]
+    private class FileOpenDialogRcw { }
+
+    [ComImport, Guid("42f85136-db7e-439c-85f1-e4075d135fc8"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    private interface IFileDialog {
+        [PreserveSig] int Show(IntPtr parent);
+        void SetFileTypes(uint cFileTypes, IntPtr rgFilterSpec);
+        void SetFileTypeIndex(uint iFileType);
+        void GetFileTypeIndex(out uint piFileType);
+        void Advise(IntPtr pfde, out uint pdwCookie);
+        void Unadvise(uint dwCookie);
+        void SetOptions(uint fos);
+        void GetOptions(out uint pfos);
+        void SetDefaultFolder(IShellItem psi);
+        void SetFolder(IShellItem psi);
+        void GetFolder(out IShellItem ppsi);
+        void GetCurrentSelection(out IShellItem ppsi);
+        void SetFileName([MarshalAs(UnmanagedType.LPWStr)] string pszName);
+        void GetFileName([MarshalAs(UnmanagedType.LPWStr)] out string pszName);
+        void SetTitle([MarshalAs(UnmanagedType.LPWStr)] string pszTitle);
+        void SetOkButtonLabel([MarshalAs(UnmanagedType.LPWStr)] string pszText);
+        void SetFileNameLabel([MarshalAs(UnmanagedType.LPWStr)] string pszLabel);
+        void GetResult(out IShellItem ppsi);
+    }
+
+    [ComImport, Guid("43826D1E-E718-42EE-BC55-A1E261C37BFE"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    private interface IShellItem {
+        void BindToHandler(IntPtr pbc, ref Guid bhid, ref Guid riid, out IntPtr ppv);
+        void GetParent(out IShellItem ppsi);
+        void GetDisplayName(uint sigdnName, out IntPtr ppszName);
+        void GetAttributes(uint sfgaoMask, out uint psfgaoAttribs);
+        void Compare(IShellItem psi, uint hint, out int piOrder);
+    }
+
+    [DllImport("shell32.dll", CharSet = CharSet.Unicode, PreserveSig = false)]
+    private static extern void SHCreateItemFromParsingName(string pszPath, IntPtr pbc, ref Guid riid, out IShellItem ppv);
+
+    public static string Escolher(IntPtr dono, string titulo, string inicial) {
+        IFileDialog dlg = (IFileDialog)new FileOpenDialogRcw();
+        dlg.SetOptions(0x20 | 0x40 | 0x800);
+        if (!string.IsNullOrEmpty(titulo)) { dlg.SetTitle(titulo); }
+        dlg.SetOkButtonLabel("Escolher pasta");
+        if (!string.IsNullOrEmpty(inicial)) {
+            try {
+                Guid g = typeof(IShellItem).GUID;
+                IShellItem item;
+                SHCreateItemFromParsingName(inicial, IntPtr.Zero, ref g, out item);
+                dlg.SetFolder(item);
+            } catch { }
+        }
+        if (dlg.Show(dono) != 0) { return null; }
+        IShellItem resultado;
+        dlg.GetResult(out resultado);
+        IntPtr p;
+        resultado.GetDisplayName(0x80058000, out p);
+        string caminho = Marshal.PtrToStringUni(p);
+        Marshal.FreeCoTaskMem(p);
+        return caminho;
+    }
+}
+'@
+        }
+        $seletorModerno = $true
+    } catch { }
+
     $avisoConfig = $null
     try {
         $configInicial = Read-SyncConfig $CaminhoConfig
@@ -2204,24 +2303,43 @@ public static class SincMapasDwm {
     }
 
     function Open-Pasta {
-        param([string]$Caminho, [string]$Selecionar, $Dono = $janela)
+        param([string]$Caminho, [string]$Selecionar, $Dono = $janela, $Acessivel = $null)
+        # Origem e destino usam o resultado da última verificação, sem testar a rede de novo.
+        if ($null -ne $Acessivel) {
+            if (-not $Acessivel) {
+                [void](Show-Dialogo $Dono 'Pasta indisponível' "Esta pasta não respondeu na última verificação:`n`n$Caminho`n`nConfira a conexão e clique em Verificar." 'aviso')
+                return
+            }
+            Start-Process -FilePath 'explorer.exe' -ArgumentList ('"{0}"' -f $Caminho)
+            return
+        }
         if ($Selecionar -and [IO.File]::Exists($Selecionar)) {
             Start-Process -FilePath 'explorer.exe' -ArgumentList ('/select,"{0}"' -f $Selecionar)
             return
         }
-        if ([string]::IsNullOrWhiteSpace($Caminho) -or -not (Test-Path -LiteralPath $Caminho -PathType Container)) {
+        if ([string]::IsNullOrWhiteSpace($Caminho) -or -not (Test-Path -LiteralPath $Caminho -PathType Container -ErrorAction SilentlyContinue)) {
             [void](Show-Dialogo $Dono 'Pasta indisponível' "Esta pasta não está acessível no momento:`n`n$Caminho" 'aviso')
             return
         }
         Start-Process -FilePath 'explorer.exe' -ArgumentList ('"{0}"' -f $Caminho)
     }
 
+    # $Acessivel vem da última verificação: a pasta atual só é usada como ponto de partida
+    # se já se sabe que ela responde, para o seletor nunca ficar esperando a rede.
     function Select-Pasta {
-        param([string]$Atual, [string]$Descricao)
+        param([string]$Atual, [string]$Descricao, [bool]$Acessivel)
+        $inicial = $null
+        if ($Acessivel -and $Atual) { $inicial = $Atual }
+        if ($seletorModerno) {
+            try {
+                $h = (New-Object System.Windows.Interop.WindowInteropHelper -ArgumentList $janela).Handle
+                return [SincMapasPasta]::Escolher($h, $Descricao, $inicial)
+            } catch { }
+        }
         $dlg = New-Object System.Windows.Forms.FolderBrowserDialog
         $dlg.Description = $Descricao
         $dlg.ShowNewFolderButton = $false
-        if ($Atual -and (Test-Path -LiteralPath $Atual -PathType Container)) { $dlg.SelectedPath = $Atual }
+        if ($inicial) { $dlg.SelectedPath = $inicial }
         try {
             if ($dlg.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { return $dlg.SelectedPath }
         } finally { $dlg.Dispose() }
@@ -2629,18 +2747,18 @@ public static class SincMapasDwm {
         }
     })
 
-    $ui.BtnAbrirOrigem.Add_Click({ Invoke-Seguro { Open-Pasta -Caminho $ui.CampoOrigem.Text.Trim() } })
-    $ui.BtnAbrirDestino.Add_Click({ Invoke-Seguro { Open-Pasta -Caminho $ui.CampoDestino.Text.Trim() } })
+    $ui.BtnAbrirOrigem.Add_Click({ Invoke-Seguro { Open-Pasta -Caminho $ui.CampoOrigem.Text.Trim() -Acessivel $app.OrigemOk } })
+    $ui.BtnAbrirDestino.Add_Click({ Invoke-Seguro { Open-Pasta -Caminho $ui.CampoDestino.Text.Trim() -Acessivel $app.DestinoOk } })
 
     $ui.BtnAlterarOrigem.Add_Click({
         Invoke-Seguro {
-            $p = Select-Pasta -Atual $ui.CampoOrigem.Text.Trim() -Descricao 'Escolha a pasta de origem (servidor). Somente os PDFs da pasta principal serão copiados.'
+            $p = Select-Pasta -Atual $ui.CampoOrigem.Text.Trim() -Descricao 'Escolha a pasta de origem no servidor' -Acessivel $app.OrigemOk
             if ($p) { $ui.CampoOrigem.Text = $p; if (Save-ConfigDaTela) { Start-Tarefa 'verificar' } }
         }
     })
     $ui.BtnAlterarDestino.Add_Click({
         Invoke-Seguro {
-            $p = Select-Pasta -Atual $ui.CampoDestino.Text.Trim() -Descricao 'Escolha a pasta de destino no Google Drive.'
+            $p = Select-Pasta -Atual $ui.CampoDestino.Text.Trim() -Descricao 'Escolha a pasta de destino no Google Drive' -Acessivel $app.DestinoOk
             if ($p) { $ui.CampoDestino.Text = $p; if (Save-ConfigDaTela) { Start-Tarefa 'verificar' } }
         }
     })
